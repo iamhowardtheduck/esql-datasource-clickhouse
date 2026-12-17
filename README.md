@@ -23,6 +23,7 @@ The 9.6.0 plugin therefore plugs into the file path:
 | `ClickHouseStorageProvider` | storage provider for `clickhouse://` and `ch://`; owns the authenticated HTTP session |
 | `ClickHouseFormatReader` | format `clickhouse`; sends the query and turns Arrow batches into pages |
 | `ClickHouseIdentity` | storage identity; also how the reader reaches the session (see its javadoc) |
+| `ClickHouseArrowStream` | checks each Arrow message, so an error sent mid-result fails the query cleanly |
 | `ClickHouseColumns` | per-type read expressions (type normalisation, below) |
 | `ClickHouseDataSourceValidator` | CRUD validation; stamps `format: clickhouse` on every dataset |
 
@@ -212,6 +213,8 @@ ClickHouse 26.11 and 24.8, with and without Elasticsearch security:
   afterwards; filters, aggregations and a query over two datasets run there
 - Iceberg tables (ClickHouse 25.8, `icebergS3`), including one with deleted rows (copy-on-write)
 - the Kibana label on 9.6.0
+- a query that fails in ClickHouse after rows have been sent (24.8 and 25.8), and ClickHouse being
+  killed mid-query (24.8): the ES|QL query fails with an error, never partial rows
 - errors surfaced with ClickHouse's own message: missing table, wrong password; validation
   errors for unknown settings, a wrong `format`, a non-ClickHouse resource
 

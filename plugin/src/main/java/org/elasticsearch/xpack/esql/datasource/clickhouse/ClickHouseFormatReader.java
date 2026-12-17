@@ -70,7 +70,7 @@ final class ClickHouseFormatReader implements FormatReader {
         try (
             InputStream in = identity.http().arrowStream(sql, null, ClickHouseHttp.defaultFormatSettings(0));
             BufferAllocator allocator = new RootAllocator();
-            ArrowStreamReader reader = new ArrowStreamReader(in, allocator)
+            ArrowStreamReader reader = ClickHouseArrowStream.open(in, allocator)
         ) {
             List<Attribute> schema = ClickHouseTypeMapping.toAttributes(reader.getVectorSchemaRoot().getSchema());
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());

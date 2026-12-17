@@ -42,7 +42,7 @@ final class ClickHousePageIterator implements CloseableIterator<Page> {
         this.stream = stream;
         this.columns = columns;
         this.blockFactory = blockFactory;
-        this.reader = new ArrowStreamReader(stream, blockFactory.arrowAllocator());
+        this.reader = ClickHouseArrowStream.open(stream, blockFactory.arrowAllocator());
         boolean success = false;
         try {
             this.hasNextBatch = advance();
@@ -110,7 +110,7 @@ final class ClickHousePageIterator implements CloseableIterator<Page> {
             }
             return false;
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed advancing ClickHouse Arrow stream", e);
+            throw new UncheckedIOException("Failed reading from ClickHouse: " + e.getMessage(), e);
         }
     }
 
