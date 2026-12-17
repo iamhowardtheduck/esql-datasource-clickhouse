@@ -1,4 +1,4 @@
-ARG STACK_VERSION=9.5.4
+ARG STACK_VERSION=9.6.0
 FROM docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
 ARG STACK_VERSION
 

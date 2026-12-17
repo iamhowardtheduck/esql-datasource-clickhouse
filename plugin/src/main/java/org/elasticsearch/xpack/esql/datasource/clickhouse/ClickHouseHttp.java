@@ -1,5 +1,5 @@
 /*
- * ClickHouse connector for ES|QL Data Federation.
+ * ClickHouse data source for ES|QL Data Federation (Elasticsearch 9.6.0).
  */
 
 package org.elasticsearch.xpack.esql.datasource.clickhouse;
@@ -69,6 +69,7 @@ final class ClickHouseHttp implements Closeable {
      *       instead of Binary, so they map to ES|QL keyword.</li>
      *   <li>{@code output_format_arrow_low_cardinality_as_dictionary=0} — flatten
      *       LowCardinality columns; dictionary-encoded vectors are not in the mapping.</li>
+     *   <li>{@code output_format_arrow_compression_method=none} — uncompressed Arrow buffers.</li>
      *   <li>{@code max_block_size} — align ClickHouse batch size with the ES|QL page size.</li>
      * </ul>
      */
@@ -76,6 +77,9 @@ final class ClickHouseHttp implements Closeable {
         Map<String, String> settings = new LinkedHashMap<>();
         settings.put("output_format_arrow_string_as_string", "1");
         settings.put("output_format_arrow_low_cardinality_as_dictionary", "0");
+        // ClickHouse 23.3+ compresses Arrow buffers with lz4_frame by default; the Arrow library
+        // bundled with Elasticsearch ships without the compression module, so ask for plain buffers.
+        settings.put("output_format_arrow_compression_method", "none");
         if (batchSize > 0) {
             settings.put("max_block_size", Integer.toString(batchSize));
         }
@@ -107,6 +111,30 @@ final class ClickHouseHttp implements Closeable {
             throw new IOException("ClickHouse returned HTTP " + response.statusCode() + " for query [" + sql + "]: " + error);
         }
         return response.body();
+    }
+
+    /** Runs a single-value query and returns the value as text (e.g. {@code SELECT count()}). */
+    String scalar(String sql) throws IOException {
+        HttpResponse<InputStream> response = send(endpoint + "/", sql + " FORMAT TabSeparated");
+        try (InputStream body = response.body()) {
+            if (response.statusCode() != 200) {
+                String error = new String(body.readNBytes(8 * 1024), StandardCharsets.UTF_8);
+                throw new IOException("ClickHouse returned HTTP " + response.statusCode() + " for query [" + sql + "]: " + error);
+            }
+            return new String(body.readNBytes(1024), StandardCharsets.UTF_8).trim();
+        }
+    }
+
+    /** Runs a small metadata query and returns the whole response as tab-separated text. */
+    String text(String sql) throws IOException {
+        HttpResponse<InputStream> response = send(endpoint + "/", sql + " FORMAT TabSeparated");
+        try (InputStream body = response.body()) {
+            if (response.statusCode() != 200) {
+                String error = new String(body.readNBytes(8 * 1024), StandardCharsets.UTF_8);
+                throw new IOException("ClickHouse returned HTTP " + response.statusCode() + " for query [" + sql + "]: " + error);
+            }
+            return new String(body.readNBytes(16 * 1024 * 1024), StandardCharsets.UTF_8);
+        }
     }
 
     /** Best-effort {@code KILL QUERY} for a cancelled ES|QL task. Never throws. */

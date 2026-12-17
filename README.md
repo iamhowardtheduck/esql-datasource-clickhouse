@@ -1,84 +1,148 @@
 # esql-datasource-clickhouse
 
-Query **ClickHouse** — and, through it, **Apache Iceberg** — directly from Elasticsearch with **ES|QL**. No ETL, no JDBC, no data duplication.
+A ClickHouse data source for **ES|QL Data Federation**, built for **Elasticsearch 9.6.0**.
+Tables are read over ClickHouse's native HTTP interface with `FORMAT ArrowStream`, so batches
+arrive columnar and convert to ES|QL blocks through core's `ArrowToEsql`. No JDBC driver.
+Apache Iceberg tables can be queried too, [through a ClickHouse view](#iceberg-through-clickhouse).
 
-```esql
-FROM clickhouse_orders
-| WHERE warehouse_code IN (FROM iceberg_shipments | WHERE status == "lost" | KEEP warehouse_code)
-| STATS at_risk_revenue = SUM(order_price) BY warehouse_code
-| SORT at_risk_revenue DESC
+> Community project, not a supported Elastic product. For Elasticsearch 9.5.4, use the
+> [`v0.1.0`](../../tree/v0.1.0) tag; `esql-ch-cloud-9.5.4.zip` in this repository is that version.
+
+## What changed from the 9.5.4 version
+
+The 9.5.4 plugin was a `ConnectorFactory`, modelled on the in-tree Arrow Flight connector. That
+design cannot work from 9.5.7 on: core refuses to execute a registered dataset through anything
+but its built-in file source (`LocalExecutionPlanner`: `external dataset [...] cannot be read
+through non-file source type [...]`), and a plugin cannot bypass the check. The in-tree Flight
+connector is itself switched off in release builds.
+
+The 9.6.0 plugin therefore plugs into the file path:
+
+| Piece | Role |
+|---|---|
+| `ClickHouseStorageProvider` | storage provider for `clickhouse://` and `ch://`; owns the authenticated HTTP session |
+| `ClickHouseFormatReader` | format `clickhouse`; sends the query and turns Arrow batches into pages |
+| `ClickHouseIdentity` | storage identity; also how the reader reaches the session (see its javadoc) |
+| `ClickHouseColumns` | per-type read expressions (type normalisation, below) |
+| `ClickHouseDataSourceValidator` | CRUD validation; stamps `format: clickhouse` on every dataset |
+
+Other differences you will notice:
+
+- **Datasets carry `"format": "clickhouse"`.** The validator adds it on `PUT`. Datasets stored by
+  the older plugin do not have it, so **re-`PUT` every ClickHouse dataset after upgrading**. Note
+  them down before the upgrade.
+- **Credentials go on the data source**, where the password is encrypted. The 9.5.4 plugin needed
+  them on the dataset, stored in plain text: move them, and rotate that password.
+- **Types are normalised server-side** (table below). In particular `UInt32` and `DateTime`, which
+  core's Arrow conversion reads wrongly, now work, and tables with `Date`, `Decimal`, `Enum`,
+  `UUID`, `Array`, `Map` or `Tuple` columns no longer fail.
+- **`COUNT(*)`-style reads** (no column projected) become one `SELECT count()`.
+- **Arrow compression is turned off** per query (`output_format_arrow_compression_method=none`);
+  ClickHouse 23.3+ defaults to `lz4_frame`, which Elasticsearch's bundled Arrow cannot read.
+- The `table` data source setting is gone; the table always comes from the dataset resource.
+
+## Requirements on the Elasticsearch side (9.6.0)
+
+Found while testing against the released 9.6.0 image:
+
+1. `esql.federation.enabled: true` on every node (unchanged; read at startup).
+2. **An Enterprise (or trial) licence.** With a basic licence every data source call fails with
+   `A valid Enterprise license is required to use ES|QL data federation`.
+3. **Cluster-state encryption keys in the keystore on every node**, or a data source with a
+   password cannot be stored (`cluster state encryption is unavailable (disabled)`):
+
+   ```bash
+   bin/elasticsearch-keystore add cluster.state.encryption.password.<id>      # the passphrase
+   bin/elasticsearch-keystore add cluster.state.encryption.active_password_id # the <id>, e.g. k1
+   ```
+
+   Use the same id and passphrase on every node. Right after startup a `PUT` can briefly return
+   503 `project encryption key is not yet available`; retry.
+4. The plugin zip is version-locked: the 9.5.4 zip will not load on 9.6.0. Remove the old plugin
+   and install this one on every node before starting it on 9.6.0.
+
+## Build (in-tree, at the 9.6.0 release commit)
+
+The data source SPI is internal to `x-pack-esql`, so the module is built inside an Elasticsearch
+checkout at the exact release commit.
+
+```bash
+# The v9.6.0 tag had not been pushed on 2026-12-07; 652adcbb is the commit the released artifacts
+# were built from (image label org.opencontainers.image.revision, and build_hash in GET /).
+git init elasticsearch && cd elasticsearch
+git remote add origin https://github.com/elastic/elasticsearch.git
+git fetch --depth 1 origin 652adcbb4f0ec11fa3948fb0a1a1192149dcc5cf && git checkout FETCH_HEAD
+cp -r ../esql-datasource-clickhouse/plugin x-pack/plugin/esql-datasource-clickhouse   # this repository
+
+# -Dbuild.snapshot=false: without it the zip is 9.6.0-SNAPSHOT and a release node rejects it.
+# -Dlicense.key: a release build insists on a key for x-pack core's own resources. Core is not
+#  bundled into this plugin (the zip contains no key), so the in-tree dev key only satisfies the check.
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew -Dbuild.snapshot=false \
+  -Dlicense.key=x-pack/plugin/core/snapshot.key \
+  :x-pack:plugin:esql-datasource-clickhouse:bundlePlugin
+# -> x-pack/plugin/esql-datasource-clickhouse/build/distributions/esql-datasource-clickhouse-9.6.0.zip
 ```
-
-Orders in ClickHouse, shipments in an Iceberg table on S3, joined in one ES|QL statement — coordinated by Elasticsearch. Add cross-cluster search and a single query spans **five data planes**: local indices, Elastic Cloud, S3 objects, ClickHouse tables, and an Iceberg lakehouse.
-
-Built on the ES|QL **Data Federation** framework (experimental in 9.5) using its connector SPI, modeled on the in-tree Arrow Flight connector. Targets **Elasticsearch 9.5.4** exactly; rebuild per version.
-
-> Community project — not a supported Elastic product.
-
-## How it works
-
-- Speaks ClickHouse's native **HTTP interface** (8123; 8443 with `secure=true`) using `FORMAT ArrowStream`
-- Arrow record batches convert straight into ES|QL compute blocks — **columnar end-to-end**
-- **Column projection and LIMIT push down** to ClickHouse (filters do not, in 9.5.4 — keep a LIMIT or aggregate)
-- Identifiers are validated (`^[A-Za-z_][A-Za-z0-9_]*$`) and back-quoted; per-query settings ride as URL parameters
-- Best-effort cancellation via `KILL QUERY ... ASYNC` keyed on a per-query `query_id`
-- URI form: `clickhouse://host[:port]/database/table_or_view`
-- **Iceberg**: ClickHouse's `iceberg()` table function reads Iceberg tables on S3; wrap it in a view and the connector federates the lakehouse with zero plugin changes (read-only; v2 delete-file support in CH 24.8 is partial — append-only tables are the safe zone)
 
 ## Install
 
-### Option A — Elastic Cloud Hosted (Extensions)
+`deploy/es-image/Dockerfile` bakes the zip into the Elasticsearch image; a plugin installed into a
+running container is lost when the container is recreated. Put the zip next to it and build:
 
-1. Use the release asset `esql-ch-cloud-9.5.4.zip` (the **flat** zip: `plugin-descriptor.properties` and the jar at the zip **root** — Cloud's validator does not descend into a wrapping folder).
-2. Cloud console → **Features → Extensions → Upload extension**: type *Elasticsearch plugin*, version `9.5.4`.
-3. Deployment → Edit → tick the extension under **Manage plugins and settings**.
-4. Add to Elasticsearch user settings, in the same plan: `esql.federation.enabled: true`
-5. Apply the plan (rolling restart), then `GET /_cat/plugins?v` — the plugin must show on **every** node.
+```dockerfile
+FROM docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+COPY esql-datasource-clickhouse-9.6.0.zip /tmp/
+RUN bin/elasticsearch-plugin install --batch file:///tmp/esql-datasource-clickhouse-9.6.0.zip
+```
 
-Deployment version must equal the plugin version exactly. Serverless does not take custom plugins.
+Or on an installed node: `bin/elasticsearch-plugin remove esql-datasource-clickhouse` (if the old
+one is present), then `bin/elasticsearch-plugin install --batch file:///path/to/zip`.
 
-### Option B — Self-managed Docker (bake the image)
-
-The ES plugins directory is container-local, so runtime installs evaporate on recreate — **bake the plugin into the image**:
+## Use
 
 ```bash
-cp esql-datasource-clickhouse-9.5.4.zip deploy/es-image/
-docker build -t elasticsearch-esql-clickhouse:9.5.4 deploy/es-image
+PUT /_query/data_source/ch_local
+{ "type": "clickhouse", "settings": { "username": "esql_reader", "password": "…" } }
+
+PUT /_query/dataset/ch_events
+{ "data_source": "ch_local", "resource": "clickhouse://clickhouse.lan:8123/analytics/events" }
+
+POST /_query
+{ "query": "FROM ch_events | WHERE status == 500 | STATS c = COUNT(*) BY path | SORT c DESC | LIMIT 10" }
 ```
 
-Run that image on **every node** (frozen tier included) with:
+Resource form: `clickhouse://host[:port]/database/table` (or `ch://`). Port defaults to 8123, or
+8443 with `?secure=true` on the URI or `"secure": true` on the data source.
 
-```yaml
-- esql.federation.enabled=true
-```
-
-The gate is per-node: a node without it rejects federated work shipped to it, causing intermittent failures. Roll nodes with `docker compose up -d --force-recreate <node>` — plain `restart` reuses the old image.
-
-### Option C — Build from source (in-tree)
-
-The plugin compiles against internal SPI, so it builds inside an Elasticsearch checkout:
-
-```bash
-git clone --depth 1 --branch v9.5.4 https://github.com/elastic/elasticsearch.git
-cp -r plugin elasticsearch/x-pack/plugin/esql-datasource-clickhouse
-cd elasticsearch
-./gradlew :x-pack:plugin:esql-datasource-clickhouse:bundlePlugin          # snapshot build
-# release-versioned build (Cloud needs elasticsearch.version=9.5.4, no -SNAPSHOT):
-./gradlew :x-pack:plugin:esql-datasource-clickhouse:bundlePlugin \
-  -Dbuild.snapshot=false \
-  -Dlicense.key=$PWD/x-pack/license-tools/src/test/resources/public.key
-```
-
-Output: `x-pack/plugin/esql-datasource-clickhouse/build/distributions/`. For Cloud, repackage flat (unzip, then re-zip from inside the folder so the descriptor sits at the root).
+Data source settings: `username`, `password` (secret; encrypted in cluster state, redacted on
+`GET`, kept when a later `PUT` omits it), `secure`, `database` (default when the resource names
+only a table), `connect_timeout_ms` (5000), `request_timeout_ms` (300000), `endpoint` (only used
+by the test-connection probe).
 
 ## ClickHouse setup
 
-See `deploy/clickhouse/`. The essentials:
+`deploy/clickhouse/` has an example container, and a restricted `esql_reader` account. The account
+needs `readonly=2`, not `1`: the plugin sends settings as URL parameters, which `1` rejects.
 
-- A dedicated read-only account with **`readonly=2`** — the connector sends settings as URL parameters, which `readonly=1` rejects.
-- **`output_format_arrow_compression_method=none`** in that account's profile — ClickHouse compresses Arrow output with LZ4_FRAME by default, which Arrow-Java can't read without an optional module. (Schema probes pass either way; the first query with rows fails without this.)
-- Set real password hashes: `echo -n 'pw' | sha256sum` into `users.d/*.xml`.
-- **S3-compatible stores that enforce SigV4 scope** (Garage, some MinIO configs): ClickHouse signs S3/Iceberg requests as `us-east-1` by default. Configure the region per endpoint or reads fail with `400 Authorization header malformed, unexpected scope`:
+## Iceberg through ClickHouse
+
+Elasticsearch 9.6.0 cannot read Iceberg itself: the module ships in the image but is off, and
+turning on its feature flag still does not let you register a table. A ClickHouse view does work:
+
+```sql
+CREATE VIEW analytics.orders_iceberg_esql
+DEFINER = some_admin SQL SECURITY DEFINER
+AS SELECT order_id, region, amount, ts
+FROM icebergS3('http://YOUR-S3-HOST:3900/BUCKET/namespace/table/', 'ACCESS_KEY', 'SECRET_KEY');
+```
+
+Register the view like any table. `DEFINER` lets `esql_reader` use the view without S3 privileges.
+The S3 key is stored in the view definition, so use a read-only key limited to that bucket.
+
+Do not point an S3 dataset at the table's `data/*.parquet` instead: it also returns rows that were
+deleted or rewritten.
+
+S3 stores that check the signing region (Garage, some MinIO setups) reject ClickHouse's default
+`us-east-1`. Set the region per endpoint in `config.d`:
 
 ```xml
 <clickhouse><s3><garage>
@@ -87,74 +151,85 @@ See `deploy/clickhouse/`. The essentials:
 </garage></s3></clickhouse>
 ```
 
-### Iceberg via ClickHouse (optional)
+## Show "ClickHouse" in Kibana
 
-```sql
-CREATE VIEW analytics.iceberg_shipments_esql AS
-SELECT shipment_id, warehouse_code, carrier, status,
-       toFloat64(weight_kg) AS weight_kg,
-       toDateTime64(ship_ts, 3) AS ship_ts
-FROM iceberg('http://YOUR-S3-HOST:3900/BUCKET/namespace/table', 'ACCESS_KEY', 'SECRET_KEY');
+Kibana's ES|QL Data Federation page has a fixed list of type names (Amazon S3, Google Cloud Storage,
+Azure) and leaves **Type** blank for any other source. `kibana/` builds a Kibana image with the
+missing name added:
+
+```bash
+docker build --build-arg STACK_VERSION=9.6.0 -t kibana-esql-clickhouse:9.6.0 kibana
 ```
 
-Register the view like any table. Credentials live in the view DDL, so the read-only account never holds them.
+It changes one label map in the browser bundle and nothing on the server. If a Kibana version does
+not contain that map, the build prints a warning and leaves Kibana as it was. Kibana lets browsers
+cache its bundles for a year, so clear the cache if the column is still blank. Creating and editing
+ClickHouse data sources still goes through the API.
 
-## Register & query
+## Type mapping
 
-```
-PUT /_query/data_source/clickhouse-prod
-{ "type": "clickhouse", "settings": {} }
+| ClickHouse | read as | ES\|QL |
+|---|---|---|
+| Int8/16/32, UInt8/16 | `toInt32` | integer |
+| Int64, UInt32 | `toInt64` | long |
+| UInt64 | `accurateCastOrNull(.., 'Int64')` | long; **null** for values above the Int64 maximum |
+| Float32/64, Decimal\* | `toFloat64` | double (decimals lose exactness) |
+| Bool | as is | boolean |
+| String | as is | keyword |
+| FixedString, Enum\*, UUID, IPv4/6, 128/256-bit ints | `toString` | keyword |
+| Date, Date32, DateTime, DateTime64(0..3) | `toDateTime64(.., 3, 'UTC')` | date |
+| DateTime64(4..9) | `toDateTime64(.., 9, 'UTC')` | date_nanos |
+| Array, Map, Tuple, JSON, anything else | `toJSONString` | keyword holding JSON |
 
-PUT /_query/dataset/clickhouse_orders
-{ "data_source": "clickhouse-prod",
-  "resource": "clickhouse://ch-host:8123/analytics/orders_esql",
-  "settings": { "username": "esql_reader", "password": "<password>" } }
+`Nullable(..)` and `LowCardinality(..)` are looked through. `MATERIALIZED`, `ALIAS` and
+`EPHEMERAL` columns are left out, as `SELECT *` does.
 
-POST /_query
-{ "query": "FROM clickhouse_orders | STATS revenue = SUM(order_price) BY warehouse_code | SORT revenue DESC" }
-```
+## What is pushed down
 
-- **Credentials go on the dataset, not the data source** — see Finding 2.
-- Dataset PUTs are lazy: the first ClickHouse contact happens at query time, so registration errors surface on first query. The true cause of any `Failed to resolve metadata` is one `grep -A8` away in the coordinating node's log.
-- Data source *names* are free; the *type* must be `clickhouse`. Multiple logical sources (e.g. one named `iceberg`) can share the type.
-- **Decimal and Date columns**: not yet in the Arrow type mapping — expose a view casting `toFloat64(...)` / `toDateTime64(..., 3)` and register the view (v0.2 fixes this natively).
+- **Projection**: only the columns the query needs are selected.
+- **Row count**: a read that projects no columns runs `SELECT count()`.
+- **LIMIT**: applied in SQL when the framework hands the reader a row limit. In testing it often
+  did not (for example `KEEP a, b | LIMIT 5`); the read is then abandoned as soon as ES|QL has
+  enough rows and the plugin sends `KILL QUERY` for it.
+- **Not pushed**: filters, aggregations other than a bare count, sorts. `WHERE` runs in ES|QL on
+  the streamed rows, so a filtered query still scans the projected columns of the whole table.
 
-Config keys: `endpoint`, `database`, `table`, `username`, `password`, `secure`, `connect_timeout_ms` (5000), `request_timeout_ms` (300000).
+Each query costs ClickHouse two `DESCRIBE TABLE` calls and one `LIMIT 0` probe besides the read.
 
-## Findings
+## Tested
 
-Discovered building and debugging this against live clusters; none are documented upstream:
+Against the released `elasticsearch:9.6.0` image (build hash `652adcbb`, single node) and
+ClickHouse 26.11 and 24.8, with and without Elasticsearch security:
 
-1. **CRUD registration requires a `DataSourceValidator`.** `PUT /_query/data_source` resolves `type` against `DataSourcePlugin#datasourceValidators()`; without one: `unknown data source type`. The in-tree Flight exemplar ships none and misleads.
-2. **The `_datasource` secrets envelope reaches connectors undecrypted (9.5.4).** Only the storage-provider path flattens and decrypts it; the connector path doesn't. Workaround: dataset-level credentials (top-level plumbing) stored non-secret. Framework gap worth fixing upstream.
-3. **JDK `HttpClient` defaults to an HTTP/2 h2c upgrade** on plaintext, which ClickHouse turns into `AUTHENTICATION_FAILED`. The client is pinned to HTTP/1.1.
-4. **ClickHouse compresses Arrow output with LZ4_FRAME by default**; Arrow-Java needs the optional `arrow-compression` module. Fixed server-side via the profile setting above.
-5. **`readonly=2`, not `1`** — the connector's per-query settings ride as URL parameters.
-6. **Arrow `Decimal(p,s,128)` and `Date` are unmapped** in this version — casting views until the mapping extension lands.
-7. **SigV4-strict S3 stores reject ClickHouse's default `us-east-1` signing scope** with an opaque 400; per-endpoint `<region>` config fixes it. The `iceberg()` metadata phase retries through the failure while the data phase fails loudly — the symptom points everywhere except the cause.
+- install and load; data source and dataset CRUD; password redacted on `GET`; password kept when
+  a replacing `PUT` omits it; stored secret still usable after a node restart
+- filters, grouped aggregations, `LIMIT`, `LOOKUP JOIN` against a local index
+- one row of every type in the table above, including nulls, a non-UTC `DateTime`, and column
+  names with a dot and a space
+- 5,000,000 rows: count and sums match ClickHouse, no duplicated or dropped rows
+- pushdown confirmed in ClickHouse's `system.query_log`
+- a rolling upgrade of a multi-node cluster from 9.5.7, with the datasets registered again
+  afterwards; filters, aggregations and a query over two datasets run there
+- Iceberg tables (ClickHouse 25.8, `icebergS3`), including one with deleted rows (copy-on-write)
+- the Kibana label on 9.6.0
+- errors surfaced with ClickHouse's own message: missing table, wrong password; validation
+  errors for unknown settings, a wrong `format`, a non-ClickHouse resource
 
-Operational lessons: image-bake plugins; `--force-recreate` is the only honest roll; container keystores are ephemeral — secure settings (including `cluster.state.encryption.password.*`) belong in a keystore-populating command wrapper; `esql.federation.enabled` on every node; Cloud extension zips must be flat.
+Not tested: TLS to ClickHouse (`secure`), an upgrade straight from 9.5.4, Elastic Cloud, Iceberg
+merge-on-read delete files, audit-log
+filtering of the password with request-body auditing enabled, and the test-connection probe
+(`POST /_query/data_source/_test` is behind a feature flag that is off in the release build).
 
-## Limitations
+## Caveats
 
-- Filters are not pushed down (9.5.4) — only projection and LIMIT
-- Single split; no parallel scan in this version
-- `STOP` returns partial results; hard cancel fails the query (a `KILL QUERY` still fires in ClickHouse)
-- Credentials are effectively plaintext in cluster state (Finding 2) — use a dedicated read-only ClickHouse account with tight `<networks>` and per-query limits, as shipped
-- No `ca_cert` / custom truststore keys yet: `secure=true` trusts the JVM default truststore only (public CAs)
-
-## Roadmap (v0.2)
-
-- Native Decimal/Date Arrow mapping (retire the casting views)
-- Filter pushdown
-- TLS trust configuration (`ca_cert`, hostname verification) + operator endpoint-allowlist parity with the S3 connector (FIPS groundwork)
-- ClickHouse as a first-class type in Kibana's Data Federation UI
-- Longer term: catalog-native `esql-datasource-iceberg` with SplitProvider parallel scans
+1. The federation SPI is internal and moves between patch releases; this code targets it exactly
+   as it is at commit `652adcbb`. Rebuild and retest for every Elasticsearch upgrade.
+2. One ClickHouse query per read, no splits; parallelism is whatever ClickHouse does internally.
+3. No automated tests ship with the module; verification was the manual run listed above.
+4. Licensing: the SPI and the code this derives from are Elastic License 2.0; keep the module
+   under the same terms.
 
 ## Credits
 
-Built with [Sourcerer](https://github.com/elastic/sourcerer) — repo-scale code search across the Elasticsearch and Kibana trees mapped the undocumented Data Federation SPI, the connector registration path, and the Kibana UI internals.
-
-## License / status
-
-Lab-grade proof of concept against internal SPI; expect the SPI to move between minors — rebuild in-tree per version. Not an official Elastic product.
+The 9.5.4 version was built with [Sourcerer](https://github.com/elastic/sourcerer), repo-scale code
+search across the Elasticsearch and Kibana trees.

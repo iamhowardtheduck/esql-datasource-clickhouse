@@ -1,11 +1,10 @@
 /*
- * ClickHouse connector for ES|QL Data Federation.
+ * ClickHouse data source for ES|QL Data Federation (Elasticsearch 9.6.0).
  */
 
 package org.elasticsearch.xpack.esql.datasource.clickhouse;
 
 import java.net.URI;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
@@ -19,34 +18,10 @@ import java.util.regex.Pattern;
  */
 record ClickHouseTarget(String endpoint, String database, String table) {
 
+    static final int DEFAULT_HTTP_PORT = 8123;
+    static final int DEFAULT_HTTPS_PORT = 8443;
+
     private static final Pattern IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
-
-    /** Key under which the resolver nests the parent data source's settings (ExternalSourceResolver.DATASOURCE_CONFIG_KEY). */
-    static final String DATASOURCE_ENVELOPE_KEY = "_datasource";
-
-    /**
-     * Effective config: the _datasource envelope flattened underneath dataset/query-level
-     * keys (which win, matching the resolver's precedence), with _-prefixed internal
-     * bookkeeping dropped. Every config consumer goes through here.
-     */
-    static Map<String, Object> effective(Map<String, Object> config) {
-        if (config == null || config.isEmpty()) {
-            return Map.of();
-        }
-        Map<String, Object> out = new HashMap<>();
-        Object envelope = config.get(DATASOURCE_ENVELOPE_KEY);
-        if (envelope instanceof Map<?, ?> ds) {
-            for (Map.Entry<?, ?> e : ds.entrySet()) {
-                out.put(String.valueOf(e.getKey()), e.getValue());
-            }
-        }
-        for (Map.Entry<String, Object> e : config.entrySet()) {
-            if (e.getKey().startsWith("_") == false) {
-                out.put(e.getKey(), e.getValue());
-            }
-        }
-        return out;
-    }
 
     static ClickHouseTarget parse(String location, Map<String, Object> config) {
         URI uri = URI.create(location);
@@ -61,7 +36,7 @@ record ClickHouseTarget(String endpoint, String database, String table) {
         boolean secure = isSecure(uri, config);
         int port = uri.getPort() > 0
             ? uri.getPort()
-            : (secure ? ClickHouseConnectorFactory.DEFAULT_HTTPS_PORT : ClickHouseConnectorFactory.DEFAULT_HTTP_PORT);
+            : (secure ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT);
         String endpoint = (secure ? "https://" : "http://") + host + ":" + port;
 
         String path = uri.getPath();

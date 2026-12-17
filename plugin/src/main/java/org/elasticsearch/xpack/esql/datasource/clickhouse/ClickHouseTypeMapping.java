@@ -1,8 +1,7 @@
 /*
- * ClickHouse connector for ES|QL Data Federation.
- * Near-verbatim adaptation of org.elasticsearch.xpack.esql.datasource.grpc.FlightTypeMapping @ v9.5.4 —
- * ClickHouse's ArrowStream output and Arrow Flight batches are the same wire objects,
- * so the conversion into ES|QL Blocks is shared via ArrowToEsql in the core esql plugin.
+ * ClickHouse data source for ES|QL Data Federation (Elasticsearch 9.6.0).
+ * Adapted from the in-tree FlightTypeMapping: ClickHouse's ArrowStream output and Arrow Flight
+ * batches are the same wire objects, so conversion into ES|QL blocks goes through core's ArrowToEsql.
  */
 
 package org.elasticsearch.xpack.esql.datasource.clickhouse;
@@ -30,7 +29,7 @@ import java.util.List;
  * <p>ClickHouse type notes:
  * <ul>
  *   <li>{@code String} arrives as Utf8 when {@code output_format_arrow_string_as_string=1}
- *       (the connector always sets it) → keyword.</li>
+ *       (always set per query) → keyword.</li>
  *   <li>{@code Nullable(T)} arrives as a nullable Arrow field → Nullability.TRUE.</li>
  *   <li>{@code DateTime}/{@code DateTime64} arrive as Arrow timestamps → datetime.</li>
  *   <li>Unsupported Arrow types (e.g. dictionary, nested Map/Tuple) fail fast with a clear
@@ -77,7 +76,7 @@ final class ClickHouseTypeMapping {
         }
 
         // The stream reader's root vectors are reused across batches; transfer to the block
-        // factory's allocator so Blocks outlive the reader, exactly as the Flight connector does.
+        // factory's allocator so Blocks outlive the reader, as the in-tree Flight code does.
         try (var vector = transfer(arrowVector, blockFactory)) {
             var mapping = ArrowToEsql.forField(arrowVector.getField());
             if (mapping == null) {
