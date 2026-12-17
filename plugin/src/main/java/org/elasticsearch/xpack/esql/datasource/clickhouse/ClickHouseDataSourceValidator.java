@@ -1,5 +1,5 @@
 /*
- * ClickHouse connector for ES|QL Data Federation.
+ * ClickHouse data source for ES|QL Data Federation (Elasticsearch 9.6.0).
  */
 
 package org.elasticsearch.xpack.esql.datasource.clickhouse;
@@ -14,31 +14,34 @@ import java.util.Set;
 
 /**
  * CRUD-time validator for the {@code clickhouse} data source type.
- * Registering this via {@code DataSourcePlugin#datasourceValidators} is what
- * makes {@code PUT /_query/data_source} accept {@code "type": "clickhouse"}.
+ *
+ * <p>Registering this via {@code DataSourcePlugin#datasourceValidators} is what
+ * makes {@code PUT /_query/data_source} accept {@code "type": "clickhouse"} at
+ * all: the CRUD layer resolves the request type against the registered
+ * validator map and rejects anything absent with
+ * {@code unknown data source type [...]} (see HttpDataSourcePlugin's javadoc,
+ * which documents exactly this behavior for its gated types).
+ *
+ * <p>Responsibilities here are CRUD-time only and involve no I/O:
+ * <ul>
+ *   <li>reject unknown datasource/dataset setting keys (same key set the
+ *       {@link ClickHouseStorageProvider} claims at query time),</li>
+ *   <li>classify {@code password} as secret so it is encrypted in cluster
+ *       state and masked ({@code ::es_redacted::}) on read,</li>
+ *   <li>sanity-check the dataset {@code resource} URI shape.</li>
+ * </ul>
+ * Reachability/auth against ClickHouse itself is exercised later by
+ * {@link ClickHouseFormatReader#metadata} when the dataset is first queried.
  */
 final class ClickHouseDataSourceValidator implements DataSourceValidator {
 
-    /** Datasource-level keys; must stay in sync with ClickHouseConnectorFactory.CONFIG_KEYS. */
-    private static final Set<String> DATASOURCE_KEYS = Set.of(
-        "endpoint",
-        "database",
-        "table",
-        "username",
-        "password",
-        "secure",
-        "connect_timeout_ms",
-        "request_timeout_ms"
-    );
+    /** Data-source settings: exactly what the storage provider claims at query time. */
+    private static final Set<String> DATASOURCE_KEYS = ClickHouseStorageProvider.CONFIG_KEYS;
 
-    // Lab-grade trade-off: secret=true stores the password encrypted, but the 9.5.4 query
-    // path (DatasetRewriter -> _datasource envelope) delivers it to CONNECTORS still encrypted
-    // (decryptInPlace is top-level only; only StorageProviderRegistry flattens+decrypts).
-    // Until that is fixed upstream, store it as a non-secret so the connector receives plaintext.
-    private static final Set<String> SECRET_KEYS = Set.of();
+    static final Set<String> SECRET_KEYS = Set.of("password");
 
-    /** Dataset-level keys: none today; the resource URI carries database/table. */
-    private static final Set<String> DATASET_KEYS = Set.of("username", "password", "secure", "connect_timeout_ms", "request_timeout_ms");
+    /** Dataset-level keys: only the format stamp; the resource URI carries database/table. */
+    private static final Set<String> DATASET_KEYS = Set.of("format");
 
     @Override
     public String type() {
@@ -85,9 +88,17 @@ final class ClickHouseDataSourceValidator implements DataSourceValidator {
                 }
             }
         }
+        Object format = datasetSettings == null ? null : datasetSettings.get("format");
+        if (format != null && ClickHouseDataSourcePlugin.FORMAT.equals(format.toString()) == false) {
+            errors.addValidationError("dataset setting [format] must be [clickhouse] for data source type [clickhouse], got [" + format + "]");
+        }
         if (errors.validationErrors().isEmpty() == false) {
             throw errors;
         }
-        return datasetSettings == null ? Map.of() : Map.copyOf(datasetSettings);
+        // Stamp the format: the location has no file extension, and the file source only claims an
+        // extensionless location when the dataset names its reader explicitly.
+        Map<String, Object> stored = new HashMap<>(datasetSettings == null ? Map.of() : datasetSettings);
+        stored.put("format", ClickHouseDataSourcePlugin.FORMAT);
+        return stored;
     }
 }

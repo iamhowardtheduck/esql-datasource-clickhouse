@@ -1,17 +1,18 @@
 /*
- * ClickHouse connector for ES|QL Data Federation.
- * Modeled on x-pack/plugin/esql-datasource-grpc/build.gradle @ v9.5.4.
+ * ClickHouse data source for ES|QL Data Federation (storage provider + Arrow format reader).
  *
- * Drop this module at: x-pack/plugin/esql-datasource-clickhouse/
- * in an elastic/elasticsearch checkout at tag v9.5.4, then build with:
- *   ./gradlew :x-pack:plugin:esql-datasource-clickhouse:bundlePlugin
+ * Drop this module at x-pack/plugin/esql-datasource-clickhouse/ in an elastic/elasticsearch
+ * checkout at the 9.6.0 release commit (652adcbb) and build with:
+ *   ./gradlew -Dbuild.snapshot=false -Dlicense.key=x-pack/plugin/core/snapshot.key \
+ *     :x-pack:plugin:esql-datasource-clickhouse:bundlePlugin
+ * See README.md.
  */
 
 apply plugin: 'elasticsearch.internal-es-plugin'
 
 esplugin {
   name = 'esql-datasource-clickhouse'
-  description = 'ClickHouse connector support for ESQL external data sources (HTTP ArrowStream transport)'
+  description = 'ClickHouse support for ESQL external data sources (HTTP ArrowStream transport)'
   classname = 'org.elasticsearch.xpack.esql.datasource.clickhouse.ClickHouseDataSourcePlugin'
   extendedPlugins = ['x-pack-esql']
 }
@@ -27,9 +28,8 @@ dependencies {
   compileOnly project(':server')
   compileOnly project(xpackModule('esql:compute'))
 
-  // Arrow vector/memory/ipc — same lib the core esql plugin and the grpc
-  // connector use (provides ArrowStreamReader and the allocator types that
-  // BlockFactory.arrowAllocator() hands out).
+  // Arrow vector/memory/ipc: the same lib the core esql plugin uses (ArrowStreamReader and the
+  // allocator types that BlockFactory.arrowAllocator() hands out).
   implementation project(":libs:arrow")
 }
 
